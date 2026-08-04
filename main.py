@@ -1,58 +1,102 @@
 """
-Task API - A full CRUD API for managing to-do tasks.
-Built with FastAPI (Python) — W2 · A1 Assignment.
+Task API — W3 · A1 Assignment: SQLite Database Edition
+Built with FastAPI + Python's built-in sqlite3 module.
 
 Stages implemented:
-  Stage 0: Hello server
-  Stage 1: Root + Health endpoints
-  Stage 2: Read (list + single task)
-  Stage 3: Create (POST with validation)
-  Stage 4: Update (PUT) + Delete (DELETE)
-  Stage 5: Swagger UI (built-in via FastAPI at /docs)
-  Extras : Filtering, Search, Stats, Reset, Mortality experiment note
+  Stage 0: Create SQLite database (tasks.db) with seed data
+  Stage 1: Read from database  (GET /tasks, GET /tasks/{id})
+  Stage 2: Insert into database (POST /tasks)
+  Stage 3: Update and delete with SQL (PUT, DELETE)
+  Stage 4: Explored SQLite (manual queries documented in README)
+  Stage 5: Database documentation in README
+  Extras : Filtering, Search (SQL LIKE), Stats (SQL COUNT), Reset, Timestamps
 """
 
+import sqlite3
+import os
+from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, field_validator
-from typing import Optional, List
-import copy
+from typing import Optional
 
 # ---------------------------------------------------------------------------
-# Stage 0 & 5 — App setup (FastAPI generates Swagger UI at /docs for free)
+# Stage 0 — Database setup
+# ---------------------------------------------------------------------------
+
+DB_PATH = os.path.join(os.path.dirname(__file__), "tasks.db")
+
+SEED_TASKS = [
+    {"title": "Learn FastAPI basics",    "done": True},
+    {"title": "Build the CRUD API",      "done": False},
+    {"title": "Push everything to GitHub","done": False},
+]
+
+
+def get_connection() -> sqlite3.Connection:
+    """Open a SQLite connection with row_factory so rows behave like dicts."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row  # lets us do row["id"] instead of row[0]
+    return conn
+
+
+@contextmanager
+def db():
+    """Context manager: open → yield → commit/rollback → close."""
+    conn = get_connection()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    """
+    Stage 0: Create the tasks table if it does not exist.
+    Insert the three seed tasks only if the table is currently empty.
+    """
+    with db() as conn:
+        # Stage 0 — create table
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                title      TEXT    NOT NULL,
+                done       INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT    NOT NULL DEFAULT (datetime('now'))
+            )
+            """
+        )
+
+        # Stage 0 — seed only when the table is empty
+        count = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        if count == 0:
+            conn.executemany(
+                "INSERT INTO tasks (title, done) VALUES (:title, :done)",
+                SEED_TASKS,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Stage 0 & 5 — App setup
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
     title="Task API",
-    version="1.0",
+    version="2.0",
     description=(
-        "A simple in-memory CRUD API for managing to-do tasks. "
-        "Built with FastAPI as part of W2 · A1 — FlyRank AI Backend Training."
+        "A CRUD API for managing to-do tasks backed by **SQLite**. "
+        "Built with FastAPI as part of W3 · A1 — FlyRank AI Backend Training. "
+        "Data persists across server restarts."
     ),
 )
 
-# ---------------------------------------------------------------------------
-# Stage 2 — In-memory "database" (a plain Python list)
-# ---------------------------------------------------------------------------
-
-SEED_TASKS = [
-    {"id": 1, "title": "Learn FastAPI basics",    "done": True},
-    {"id": 2, "title": "Build the CRUD API",       "done": False},
-    {"id": 3, "title": "Push everything to GitHub","done": False},
-]
-
-# Working copy — mutated by POST/PUT/DELETE
-tasks: List[dict] = copy.deepcopy(SEED_TASKS)
-
-# Auto-incrementing id counter
-next_id: int = len(SEED_TASKS) + 1
-
-
-def _find_task(task_id: int) -> dict:
-    """Return a task dict or raise 404."""
-    for t in tasks:
-        if t["id"] == task_id:
-            return t
-    raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+# Create/seed the database the moment the module loads
+init_db()
 
 
 # ---------------------------------------------------------------------------
@@ -82,8 +126,21 @@ class TaskUpdate(BaseModel):
         return v.strip() if v else v
 
 
+def _row_to_dict(row: sqlite3.Row) -> dict:
+    """Convert a sqlite3.Row to a plain dict."""
+    return dict(row)
+
+
+def _find_or_404(conn: sqlite3.Connection, task_id: int) -> dict:
+    """Return one task dict or raise 404."""
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail={"error": "Task not found"})
+    return _row_to_dict(row)
+
+
 # ---------------------------------------------------------------------------
-# Stage 1 — Root and Health endpoints
+# Meta endpoints
 # ---------------------------------------------------------------------------
 
 @app.get(
@@ -96,7 +153,8 @@ def root():
     """Describe this API."""
     return {
         "name": "Task API",
-        "version": "1.0",
+        "version": "2.0",
+        "storage": "SQLite (tasks.db)",
         "endpoints": ["/tasks", "/tasks/{id}", "/health", "/stats", "/reset"],
     }
 
@@ -113,16 +171,15 @@ def health():
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 — Read endpoints
+# Stage 1 — Read endpoints (SQL SELECT)
 # ---------------------------------------------------------------------------
 
 @app.get(
     "/tasks",
     summary="List all tasks",
     description=(
-        "Returns all tasks. "
-        "Optional query parameters: `done` (true/false) to filter by status, "
-        "`search` to filter by title substring."
+        "Returns all tasks from the SQLite database. "
+        "Optional: `done` (true/false) filter, `search` title substring (SQL LIKE)."
     ),
     tags=["Tasks"],
 )
@@ -131,33 +188,48 @@ def list_tasks(
     search: Optional[str]  = Query(default=None, description="Filter tasks whose title contains this string"),
 ):
     """
-    Get all tasks with optional filtering.
+    Stage 1 + Extras: Read tasks with optional SQL filtering.
 
-    - **done=true** — only completed tasks
-    - **done=false** — only open tasks
-    - **search=milk** — only tasks whose title contains "milk" (case-insensitive)
+    - **done=true** — WHERE done = 1
+    - **done=false** — WHERE done = 0
+    - **search=milk** — WHERE title LIKE '%milk%'
     """
-    result = tasks
+    sql    = "SELECT * FROM tasks"
+    params: list = []
+    clauses: list[str] = []
+
     if done is not None:
-        result = [t for t in result if t["done"] == done]
+        clauses.append("done = ?")
+        params.append(1 if done else 0)
     if search:
-        result = [t for t in result if search.lower() in t["title"].lower()]
-    return result
+        clauses.append("title LIKE ?")
+        params.append(f"%{search}%")
+
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+
+    sql += " ORDER BY id"
+
+    with db() as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    return [_row_to_dict(r) for r in rows]
 
 
 @app.get(
     "/tasks/{task_id}",
     summary="Get a single task",
-    description="Returns one task by its numeric ID. Returns 404 if the task does not exist.",
+    description="Returns one task by its numeric ID. Returns 404 if not found.",
     tags=["Tasks"],
 )
 def get_task(task_id: int):
-    """Retrieve a task by ID."""
-    return _find_task(task_id)
+    """Stage 1: Retrieve a task by ID."""
+    with db() as conn:
+        return _find_or_404(conn, task_id)
 
 
 # ---------------------------------------------------------------------------
-# Stage 3 — Create endpoint
+# Stage 2 — Create endpoint (SQL INSERT)
 # ---------------------------------------------------------------------------
 
 @app.post(
@@ -165,95 +237,116 @@ def get_task(task_id: int):
     status_code=201,
     summary="Create a new task",
     description=(
-        "Creates a task with the given `title`. "
-        "The server assigns the ID and sets `done` to `false`. "
+        "Inserts a new row into the database. "
         "Returns 400 if `title` is missing or blank."
     ),
     tags=["Tasks"],
 )
 def create_task(payload: TaskCreate):
-    """Create a task — returns the created object with status 201."""
-    global next_id
-    new_task = {"id": next_id, "title": payload.title, "done": False}
-    tasks.append(new_task)
-    next_id += 1
-    return new_task
+    """Stage 2: INSERT a new task — returns the created object with status 201."""
+    with db() as conn:
+        cursor = conn.execute(
+            "INSERT INTO tasks (title, done) VALUES (?, ?)",
+            (payload.title, 0),
+        )
+        new_id = cursor.lastrowid
+        return _find_or_404(conn, new_id)
 
 
 # ---------------------------------------------------------------------------
-# Stage 4 — Update and Delete endpoints
+# Stage 3 — Update and Delete endpoints (SQL UPDATE / DELETE)
 # ---------------------------------------------------------------------------
 
 @app.put(
     "/tasks/{task_id}",
     summary="Update a task",
     description=(
-        "Updates the `title` and/or `done` field of an existing task. "
+        "Updates `title` and/or `done` for an existing task using SQL UPDATE. "
         "Returns 404 for unknown IDs, 400 for invalid bodies."
     ),
     tags=["Tasks"],
 )
 def update_task(task_id: int, payload: TaskUpdate):
-    """Partially update a task (title and/or done)."""
-    task = _find_task(task_id)
-
+    """Stage 3: Partially update a task (title and/or done) via SQL UPDATE."""
     if payload.title is None and payload.done is None:
         raise HTTPException(
             status_code=400,
             detail="Request body must include at least one of: title, done",
         )
 
-    if payload.title is not None:
-        task["title"] = payload.title
-    if payload.done is not None:
-        task["done"] = payload.done
+    with db() as conn:
+        # Make sure the task exists first
+        _find_or_404(conn, task_id)
 
-    return task
+        set_clauses: list[str] = ["updated_at = datetime('now')"]
+        params: list = []
+
+        if payload.title is not None:
+            set_clauses.append("title = ?")
+            params.append(payload.title)
+        if payload.done is not None:
+            set_clauses.append("done = ?")
+            params.append(1 if payload.done else 0)
+
+        params.append(task_id)
+        conn.execute(
+            f"UPDATE tasks SET {', '.join(set_clauses)} WHERE id = ?",
+            params,
+        )
+
+        return _find_or_404(conn, task_id)
 
 
 @app.delete(
     "/tasks/{task_id}",
     status_code=204,
     summary="Delete a task",
-    description="Removes a task permanently. Returns 204 (no body) on success, 404 if not found.",
+    description="Removes a task permanently from the database. Returns 204 on success, 404 if not found.",
     tags=["Tasks"],
 )
 def delete_task(task_id: int):
-    """Delete a task by ID — returns 204 No Content."""
-    task = _find_task(task_id)
-    tasks.remove(task)
+    """Stage 3: DELETE a task by ID — returns 204 No Content."""
+    with db() as conn:
+        _find_or_404(conn, task_id)           # raises 404 if missing
+        conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
     return None
 
 
 # ---------------------------------------------------------------------------
-# Extras — Stats, Reset
+# Extras — Stats (SQL COUNT), Reset
 # ---------------------------------------------------------------------------
 
 @app.get(
     "/stats",
     summary="Task statistics",
-    description="Returns total, done, and open task counts.",
+    description="Returns total, done, and open task counts using SQL COUNT().",
     tags=["Extras"],
 )
 def get_stats():
-    """Aggregate counts across all tasks."""
-    done_count = sum(1 for t in tasks if t["done"])
+    """Extras: Aggregate counts using SQL COUNT() — no Python counting needed."""
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        done  = conn.execute("SELECT COUNT(*) FROM tasks WHERE done = 1").fetchone()[0]
     return {
-        "total": len(tasks),
-        "done":  done_count,
-        "open":  len(tasks) - done_count,
+        "total": total,
+        "done":  done,
+        "open":  total - done,
     }
 
 
 @app.post(
     "/reset",
     summary="Reset to seed data",
-    description="Restores the original 3 seed tasks. Useful for demos.",
+    description="Wipes all tasks and re-inserts the original 3 seed tasks. Useful for demos.",
     tags=["Extras"],
 )
 def reset_tasks():
-    """Restore the 3 seed tasks (wipes any changes)."""
-    global tasks, next_id
-    tasks   = copy.deepcopy(SEED_TASKS)
-    next_id = len(SEED_TASKS) + 1
-    return {"message": "Tasks reset to seed data", "tasks": tasks}
+    """Restore the 3 seed tasks (deletes everything first, then re-inserts)."""
+    with db() as conn:
+        conn.execute("DELETE FROM tasks")
+        conn.executemany(
+            "INSERT INTO tasks (title, done) VALUES (:title, :done)",
+            SEED_TASKS,
+        )
+        rows = conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+    return {"message": "Tasks reset to seed data", "tasks": [_row_to_dict(r) for r in rows]}

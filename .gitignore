@@ -23,3 +23,6 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+# SQLite database (auto-created on first run)
+tasks.db
